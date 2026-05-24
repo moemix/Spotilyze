@@ -1,197 +1,326 @@
-import { useMemo, useState } from 'react';
-import FileUpload from './components/FileUpload';
-import FilterPanel from './components/FilterPanel';
-import FunInsights from './components/FunInsights';
-import MetricCard from './components/MetricCard';
-import RankingTable from './components/RankingTable';
-import TimeCharts from './components/TimeCharts';
-import LocationInsights from './components/LocationInsights';
-import { useSpotifyData } from './hooks/useSpotifyData';
-import { buildFunInsights, rankBy } from './utils/aggregations';
-import { parseSpotifyFiles } from './utils/parser';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
-const formatHours = (ms: number) => `${(ms / 36e5).toFixed(1)} h`;
+type Tool = 'pen' | 'eraser';
+
+type Point = {
+  x: number;
+  y: number;
+};
+
+type Landmark = { x: number; y: number; z: number };
+
+type Results = {
+  multiHandLandmarks?: Landmark[][];
+};
+
+type HandsInstance = {
+  setOptions: (options: Record<string, unknown>) => void;
+  onResults: (callback: (results: Results) => void) => void;
+  send: (input: { image: HTMLVideoElement }) => Promise<void>;
+  close: () => void;
+};
+
+declare global {
+  interface Window {
+    Hands: new (config: { locateFile: (file: string) => string }) => HandsInstance;
+  }
+}
+
+const COLORS = ['#ffffff', '#22c55e', '#38bdf8', '#f97316', '#f43f5e', '#a78bfa'];
+
+const loadScript = (src: string) =>
+  new Promise<void>((resolve, reject) => {
+    if (document.querySelector(`script[src="${src}"]`)) {
+      resolve();
+      return;
+    }
+
+    const script = document.createElement('script');
+    script.src = src;
+    script.async = true;
+    script.onload = () => resolve();
+    script.onerror = () => reject(new Error(`Failed loading script ${src}`));
+    document.head.appendChild(script);
+  });
+
+const isFingerExtended = (tipY: number, pipY: number) => tipY < pipY;
 
 const App = () => {
-  const { plays, summary, filters, filteredPlays, lifetimeSummary, filteredSummary, setFilters, updateData } =
-    useSpotifyData();
-  const [isLoading, setIsLoading] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const drawCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const handsRef = useRef<HandsInstance | null>(null);
+  const frameRef = useRef<number>();
+  const previousPointRef = useRef<Point | null>(null);
+  const clearGestureStartRef = useRef<number | null>(null);
 
-  const handleFilesSelected = async (files: File[]) => {
-    setIsLoading(true);
-    setErrorMessage(null);
-    try {
-      const result = await parseSpotifyFiles(files);
-      updateData(result.plays, result.invalidFiles, files.length);
-    } catch (error) {
-      setErrorMessage(error instanceof Error ? error.message : 'Failed to parse files.');
-    } finally {
-      setIsLoading(false);
-    }
-  };
+  const [tool, setTool] = useState<Tool>('pen');
+  const [brushSize, setBrushSize] = useState(6);
+  const [color, setColor] = useState(COLORS[1]);
+  const [status, setStatus] = useState('Initializing camera and hand model...');
+  const [isReady, setIsReady] = useState(false);
 
-  const funInsights = useMemo(() => buildFunInsights(filteredPlays), [filteredPlays]);
+  const clearCanvas = useCallback(() => {
+    const canvas = drawCanvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+  }, []);
 
-  const topArtists = useMemo(() => rankBy(filteredPlays, (play) => play.artistName), [filteredPlays]);
-  const topTracks = useMemo(() => rankBy(filteredPlays, (play) => play.trackName), [filteredPlays]);
-  const topAlbums = useMemo(() => rankBy(filteredPlays, (play) => play.albumName), [filteredPlays]);
-  const topContexts = useMemo(() => rankBy(filteredPlays, (play) => play.contextType), [filteredPlays]);
+  const resizeCanvases = useCallback(() => {
+    const video = videoRef.current;
+    const drawCanvas = drawCanvasRef.current;
+    const previewCanvas = previewCanvasRef.current;
+    if (!video || !drawCanvas || !previewCanvas) return;
 
-  const hasData = plays.length > 0;
+    const width = video.videoWidth || 960;
+    const height = video.videoHeight || 540;
+
+    drawCanvas.width = width;
+    drawCanvas.height = height;
+    previewCanvas.width = width;
+    previewCanvas.height = height;
+  }, []);
+
+  const drawLine = useCallback(
+    (from: Point, to: Point, activeTool: Tool) => {
+      const canvas = drawCanvasRef.current;
+      if (!canvas) return;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.lineWidth = brushSize;
+      if (activeTool === 'eraser') {
+        ctx.globalCompositeOperation = 'destination-out';
+        ctx.strokeStyle = 'rgba(0,0,0,1)';
+      } else {
+        ctx.globalCompositeOperation = 'source-over';
+        ctx.strokeStyle = color;
+      }
+
+      ctx.beginPath();
+      ctx.moveTo(from.x, from.y);
+      ctx.lineTo(to.x, to.y);
+      ctx.stroke();
+    },
+    [brushSize, color]
+  );
+
+  const handleResults = useCallback(
+    (results: Results) => {
+      const previewCanvas = previewCanvasRef.current;
+      if (!previewCanvas) return;
+      const previewCtx = previewCanvas.getContext('2d');
+      if (!previewCtx) return;
+
+      previewCtx.clearRect(0, 0, previewCanvas.width, previewCanvas.height);
+
+      const landmarks = results.multiHandLandmarks?.[0];
+      if (!landmarks) {
+        previousPointRef.current = null;
+        setStatus('Show your hand to start drawing.');
+        return;
+      }
+
+      const indexTip = landmarks[8];
+      const thumbTip = landmarks[4];
+      const middleTip = landmarks[12];
+      const ringTip = landmarks[16];
+      const pinkyTip = landmarks[20];
+
+      const indexExtended = isFingerExtended(indexTip.y, landmarks[6].y);
+      const middleExtended = isFingerExtended(middleTip.y, landmarks[10].y);
+      const ringExtended = isFingerExtended(ringTip.y, landmarks[14].y);
+      const pinkyExtended = isFingerExtended(pinkyTip.y, landmarks[18].y);
+      const thumbExtended = thumbTip.x < landmarks[3].x;
+
+      const extendedCount = [indexExtended, middleExtended, ringExtended, pinkyExtended, thumbExtended].filter(
+        Boolean
+      ).length;
+
+      const point = {
+        x: (1 - indexTip.x) * previewCanvas.width,
+        y: indexTip.y * previewCanvas.height
+      };
+
+      previewCtx.fillStyle = 'rgba(56, 189, 248, 0.95)';
+      previewCtx.beginPath();
+      previewCtx.arc(point.x, point.y, 8, 0, Math.PI * 2);
+      previewCtx.fill();
+
+      const now = performance.now();
+
+      if (extendedCount === 0) {
+        setTool('eraser');
+        setStatus('Gesture detected: closed fist → eraser');
+      } else if (indexExtended && !middleExtended && !ringExtended && !pinkyExtended) {
+        setTool('pen');
+        setStatus('Gesture detected: index finger → drawing');
+      } else if (extendedCount >= 4) {
+        setStatus('Gesture detected: open hand → pause');
+      }
+
+      if (indexExtended && middleExtended && !ringExtended && !pinkyExtended) {
+        if (!clearGestureStartRef.current) {
+          clearGestureStartRef.current = now;
+        }
+
+        const heldFor = now - clearGestureStartRef.current;
+        setStatus(`Hold peace sign to clear (${Math.max(0, 1000 - heldFor).toFixed(0)}ms)`);
+
+        if (heldFor > 1000) {
+          clearCanvas();
+          clearGestureStartRef.current = null;
+          setStatus('Canvas cleared!');
+        }
+      } else {
+        clearGestureStartRef.current = null;
+      }
+
+      if (indexExtended && !middleExtended) {
+        if (previousPointRef.current) {
+          drawLine(previousPointRef.current, point, tool);
+        }
+        previousPointRef.current = point;
+      } else {
+        previousPointRef.current = null;
+      }
+    },
+    [clearCanvas, drawLine, tool]
+  );
+
+  useEffect(() => {
+    let stream: MediaStream | null = null;
+    let active = true;
+
+    const runDetection = async () => {
+      const video = videoRef.current;
+      const hands = handsRef.current;
+      if (!active || !video || !hands) return;
+
+      if (video.readyState >= 2) {
+        await hands.send({ image: video });
+      }
+
+      frameRef.current = requestAnimationFrame(runDetection);
+    };
+
+    const start = async () => {
+      try {
+        await loadScript('https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js');
+        if (!window.Hands) throw new Error('MediaPipe Hands was not loaded');
+
+        const hands = new window.Hands({
+          locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+        });
+
+        hands.setOptions({
+          maxNumHands: 1,
+          modelComplexity: 1,
+          minDetectionConfidence: 0.6,
+          minTrackingConfidence: 0.6
+        });
+        hands.onResults(handleResults);
+        handsRef.current = hands;
+
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            width: { ideal: 960 },
+            height: { ideal: 540 },
+            facingMode: 'user'
+          },
+          audio: false
+        });
+
+        if (!videoRef.current) return;
+        videoRef.current.srcObject = stream;
+        await videoRef.current.play();
+        resizeCanvases();
+
+        setIsReady(true);
+        setStatus('Ready! Keep only index finger up to draw.');
+        frameRef.current = requestAnimationFrame(runDetection);
+      } catch (error) {
+        setStatus(`Unable to start: ${error instanceof Error ? error.message : 'Unknown error'}`);
+      }
+    };
+
+    start();
+
+    return () => {
+      active = false;
+      if (frameRef.current) cancelAnimationFrame(frameRef.current);
+      handsRef.current?.close();
+      stream?.getTracks().forEach((track) => track.stop());
+    };
+  }, [handleResults, resizeCanvases]);
+
+  const toolHint = useMemo(() => (tool === 'pen' ? 'Drawing mode' : 'Eraser mode'), [tool]);
 
   return (
-    <div className="min-h-screen bg-base-900 text-slate-100">
-      <header className="sticky top-0 z-10 bg-base-900/80 backdrop-blur border-b border-base-700">
-        <div className="max-w-6xl mx-auto px-6 py-4 flex items-center justify-between">
+    <main className="app-shell">
+      <section className="panel">
+        <h1>AirSketch</h1>
+        <p>HTML5 hand-tracking drawing app with camera-based finger painting.</p>
+
+        <div className="controls">
+          <label>
+            Brush size: {brushSize}px
+            <input
+              type="range"
+              min={2}
+              max={30}
+              value={brushSize}
+              onChange={(event) => setBrushSize(Number(event.target.value))}
+            />
+          </label>
+
           <div>
-            <h1 className="text-2xl font-semibold">Spotilyze</h1>
-            <p className="text-sm text-slate-400">Spotify listening dashboard</p>
+            <span>Color palette</span>
+            <div className="swatches">
+              {COLORS.map((swatch) => (
+                <button
+                  key={swatch}
+                  className={`swatch ${swatch === color ? 'active' : ''}`}
+                  style={{ background: swatch }}
+                  onClick={() => {
+                    setColor(swatch);
+                    setTool('pen');
+                  }}
+                  aria-label={`Set color ${swatch}`}
+                />
+              ))}
+            </div>
           </div>
-          <nav className="hidden md:flex gap-4 text-sm text-slate-300">
-            <a href="#overview" className="hover:text-accent-300 transition">
-              Overview
-            </a>
-            <a href="#time" className="hover:text-accent-300 transition">
-              Time
-            </a>
-            <a href="#location" className="hover:text-accent-300 transition">
-              Location
-            </a>
-            <a href="#rankings" className="hover:text-accent-300 transition">
-              Artists & Tracks
-            </a>
-            <a href="#fun" className="hover:text-accent-300 transition">
-              Fun Insights
-            </a>
-            <a href="#about" className="hover:text-accent-300 transition">
-              About
-            </a>
-          </nav>
+
+          <div className="inline-buttons">
+            <button onClick={() => setTool('pen')}>Pen</button>
+            <button onClick={() => setTool('eraser')}>Eraser</button>
+            <button onClick={clearCanvas}>Clear</button>
+          </div>
         </div>
-      </header>
 
-      <main className="max-w-6xl mx-auto px-6 py-8 space-y-12">
-        <section id="overview" className="space-y-6">
-          <FileUpload onFilesSelected={handleFilesSelected} />
-          {isLoading ? <p className="text-sm text-slate-400">Parsing your files...</p> : null}
-          {errorMessage ? <p className="text-sm text-red-300">{errorMessage}</p> : null}
+        <ul>
+          <li>👆 Index finger: draw / erase.</li>
+          <li>✊ Fist: auto-switch to eraser.</li>
+          <li>🖐 Open hand: pause drawing.</li>
+          <li>✌ Hold peace sign for 1 second: clear canvas.</li>
+        </ul>
 
-          {summary.totalPlays > 0 ? (
-            <div className="bg-base-800/60 rounded-2xl p-6 space-y-2">
-              <h2 className="text-lg font-semibold">Import summary</h2>
-              <div className="text-sm text-slate-300 flex flex-wrap gap-4">
-                <span>Files: {summary.fileCount}</span>
-                <span>Total plays: {summary.totalPlays}</span>
-                {summary.dateRange ? (
-                  <span>
-                    Date range: {summary.dateRange.start.toDateString()} - {summary.dateRange.end.toDateString()}
-                  </span>
-                ) : null}
-              </div>
-              {summary.invalidFiles.length > 0 ? (
-                <p className="text-sm text-amber-300">Ignored invalid files: {summary.invalidFiles.join(', ')}</p>
-              ) : null}
-            </div>
-          ) : (
-            <p className="text-sm text-slate-400">Upload your exported JSON files to unlock the dashboard.</p>
-          )}
+        <p className="status">
+          <strong>{isReady ? toolHint : 'Starting...'}</strong> {status}
+        </p>
+      </section>
 
-          {hasData ? (
-            <FilterPanel plays={plays} filters={filters} onChange={setFilters} />
-          ) : null}
-
-          {hasData ? (
-            <div className="grid md:grid-cols-2 xl:grid-cols-4 gap-4">
-              <MetricCard
-                title="Listening time (filtered)"
-                value={formatHours(filteredSummary.totalMs)}
-                subtitle={`Lifetime: ${formatHours(lifetimeSummary.totalMs)}`}
-              />
-              <MetricCard
-                title="Total plays"
-                value={`${filteredSummary.totalPlays}`}
-                subtitle={`Lifetime: ${lifetimeSummary.totalPlays}`}
-              />
-              <MetricCard
-                title="Unique artists"
-                value={`${filteredSummary.uniqueArtists}`}
-                subtitle={`Lifetime: ${lifetimeSummary.uniqueArtists}`}
-              />
-              <MetricCard
-                title="Unique tracks"
-                value={`${filteredSummary.uniqueTracks}`}
-                subtitle={`Lifetime: ${lifetimeSummary.uniqueTracks}`}
-              />
-              <MetricCard
-                title="First listened"
-                value={lifetimeSummary.firstPlay ? lifetimeSummary.firstPlay.toDateString() : '—'}
-              />
-              <MetricCard
-                title="Last listened"
-                value={lifetimeSummary.lastPlay ? lifetimeSummary.lastPlay.toDateString() : '—'}
-              />
-              <MetricCard
-                title="Top artist (all time)"
-                value={lifetimeSummary.topArtist ?? '—'}
-              />
-              <MetricCard
-                title="Top track (all time)"
-                value={lifetimeSummary.topTrack ?? '—'}
-              />
-            </div>
-          ) : null}
-        </section>
-
-        {hasData ? (
-          <section id="time" className="space-y-6">
-            <TimeCharts plays={filteredPlays} />
-          </section>
-        ) : null}
-
-        {hasData ? (
-          <section id="location" className="space-y-4">
-            <h2 className="text-xl font-semibold">Location insights</h2>
-            <LocationInsights plays={filteredPlays} />
-          </section>
-        ) : null}
-
-        {hasData ? (
-          <section id="rankings" className="space-y-6">
-            <div className="grid lg:grid-cols-2 gap-6">
-              <RankingTable title="Top artists" items={topArtists} />
-              <RankingTable title="Top tracks" items={topTracks} />
-              <RankingTable title="Top albums" items={topAlbums} />
-              <RankingTable title="Top contexts" items={topContexts} />
-            </div>
-          </section>
-        ) : null}
-
-        {hasData ? (
-          <section id="fun" className="space-y-4">
-            <h2 className="text-xl font-semibold">Fun insights</h2>
-            <FunInsights insights={funInsights} />
-          </section>
-        ) : null}
-
-        <section id="about" className="space-y-4">
-          <h2 className="text-xl font-semibold">About this dashboard</h2>
-          <div className="bg-base-800/60 rounded-2xl p-6 text-sm text-slate-300 space-y-3">
-            <p>
-              Spotilyze runs entirely in your browser. Upload your local Spotify export JSON files and the data is
-              parsed locally. Nothing is uploaded, stored, or shared.
-            </p>
-            <p>
-              <strong>Overview</strong> highlights your top metrics and total listening time. <strong>Time</strong>{' '}
-              reveals long-term trends, seasonal patterns, and your weekday/hour heatmap. <strong>Location</strong>{' '}
-              summarizes where your listening happens and how it shifts over time. <strong>Artists & Tracks</strong>{' '}
-              gives sortable leaderboards. <strong>Fun insights</strong> surfaces shareable stats about your listening
-              personality.
-            </p>
-          </div>
-        </section>
-      </main>
-    </div>
+      <section className="stage" aria-live="polite">
+        <video ref={videoRef} muted playsInline />
+        <canvas ref={drawCanvasRef} className="draw-layer" />
+        <canvas ref={previewCanvasRef} className="preview-layer" />
+      </section>
+    </main>
   );
 };
 
